@@ -1,0 +1,168 @@
+#include <Arduino.h>
+#include <WiFi.h>
+#include <PubSubClient.h>
+#include <Preferences.h>
+#include <ModbusMaster.h>
+
+// --- Cấu hình chân GPIO ---
+#define PIN_VAN_XA       5
+#define PIN_BOM_PHAN     6
+#define PIN_BOM_SACH     7
+#define PIN_POWER_SENSOR 2
+#define RX_PIN           20
+#define TX_PIN           21
+
+// --- Cấu hình WiFi & MQTT (Thay đổi theo server của bạn) ---
+const char* ssid = "VIETTEL_dD3K9h";
+const char* password = "4uCKYFyA";
+const char* mqtt_server = "broker.emqx.io";
+const int   mqtt_port = 1883;
+const char* topic_data = "quantrac/DuLieuCamBien";
+const char* topic_config = "quantrac/CauHinh";
+
+// --- Biến lưu trữ trong RAM (Giữ được qua Deep Sleep) ---
+RTC_DATA_ATTR float last_ph = 0, last_ec = 0;
+
+// --- Biến cấu hình lưu Flash (ROM) ---
+int t_bom_phan = 30; // Giây
+int t_bom_sach = 30; // Giây
+int sleep_time_min = 120;
+
+HardwareSerial MySerial(1);
+ModbusMaster node;
+WiFiClient espClient;
+PubSubClient client(espClient);
+Preferences preferences;
+
+// ================================================================
+// HÀM HỖ TRỢ MODBUS
+// ================================================================
+float readFloat32(uint8_t id, uint16_t reg) {
+  node.begin(id, MySerial);
+  delay(100); 
+  uint8_t result = node.readHoldingRegisters(reg, 2);
+  if (result == node.ku8MBSuccess) {
+    union { uint16_t regs[2]; float f; } converter;
+    converter.regs[0] = node.getResponseBuffer(0); 
+    converter.regs[1] = node.getResponseBuffer(1); 
+    return converter.f;
+  }
+  return -1.0;
+}
+
+// ================================================================
+// QUY TRÌNH 1: BƠM DỊCH VÀ ĐO (LỌC NHIỄU)
+// ================================================================
+void quyTrinh_BomVaDo() {
+  Serial.println(">>> 1. Bom phan vao Flow Cell...");
+  digitalWrite(PIN_VAN_XA, HIGH);
+  digitalWrite(PIN_BOM_PHAN, HIGH);
+  delay(t_bom_phan * 1000);
+  
+  digitalWrite(PIN_BOM_PHAN, LOW);
+  digitalWrite(PIN_VAN_XA, LOW);
+  Serial.println(">>> Dung bom. Doi on dinh (3s)...");
+  delay(3000);
+
+  float samples_ph[10], samples_ec[10];
+  float sum_ph = 0, sum_ec = 0;
+  int count_ph = 0, count_ec = 0;
+
+  for (int i = 0; i < 10; i++) {
+    float p = readFloat32(1, 0x0001);
+    float e = readFloat32(2, 0x0000);
+    if (p != -1.0) { samples_ph[count_ph++] = p; sum_ph += p; }
+    if (e != -1.0) { samples_ec[count_ec++] = e; sum_ec += e; }
+    delay(500);
+  }
+
+  // Kiểm tra sai số 0.1 cho pH
+  if (count_ph > 0) {
+    float min_v = samples_ph[0], max_v = samples_ph[0];
+    for(int i=1; i<count_ph; i++) {
+      if(samples_ph[i] < min_v) min_v = samples_ph[i];
+      if(samples_ph[i] > max_v) max_v = samples_ph[i];
+    }
+    if ((max_v - min_v) <= 0.1) last_ph = sum_ph / count_ph;
+    else Serial.println("Cảnh báo: pH nhiễu cao!");
+  }
+  
+  if (count_ec > 0) last_ec = sum_ec / count_ec;
+}
+
+// ================================================================
+// QUY TRÌNH 2: RỬA BÌNH
+// ================================================================
+void quyTrinh_RuaBinh() {
+  Serial.println(">>> 2. Rua binh bang nuoc sach...");
+  digitalWrite(PIN_VAN_XA, HIGH);
+  digitalWrite(PIN_BOM_SACH, HIGH);
+  delay(t_bom_sach * 1000);
+  
+  digitalWrite(PIN_BOM_SACH, LOW);
+  digitalWrite(PIN_VAN_XA, LOW);
+  Serial.println(">>> Da ve sinh xong.");
+}
+
+// ================================================================
+// QUY TRÌNH 3: GỬI DỮ LIỆU & NHẬN CẤU HÌNH
+// ================================================================
+void callback(char* topic, byte* payload, unsigned int length) {
+  // Xử lý cấu hình từ Server gửi xuống (JSON đơn giản hoặc chuỗi)
+  String msg = "";
+  for (int i = 0; i < length; i++) msg += (char)payload[i];
+  Serial.println("Nhan cau hinh moi: " + msg);
+  // Ví dụ: Server gửi "60" để đổi sleep_time_min sang 60 phút
+  int val = msg.toInt();
+  if (val > 0) {
+    sleep_time_min = val;
+    preferences.begin("cfg", false);
+    preferences.putInt("sleep", sleep_time_min);
+    preferences.end();
+  }
+}
+
+void guiDuLieu() {
+  WiFi.begin(ssid, password);
+  int retry = 0;
+  while (WiFi.status() != WL_CONNECTED && retry < 20) { delay(500); retry++; }
+
+  if (WiFi.status() == WL_CONNECTED) {
+    client.setServer(mqtt_server, 1883);
+    client.setCallback(callback);
+    if (client.connect("ESP32_FertilizerNode")) {
+      String data = "{\"ph\":" + String(last_ph) + ",\"ec\":" + String(last_ec) + ",\"sleep\":" + String(sleep_time_min) + "}";
+      client.publish(topic_data, data.c_str());
+      client.subscribe(topic_config);
+      // Đợi 2 giây để nhận lệnh config nếu có
+      unsigned long start = millis();
+      while (millis() - start < 2000) { client.loop(); }
+    }
+  }
+}
+
+void setup() {
+  Serial.begin(115200);
+  pinMode(PIN_VAN_XA, OUTPUT); pinMode(PIN_BOM_PHAN, OUTPUT);
+  pinMode(PIN_BOM_SACH, OUTPUT); pinMode(PIN_POWER_SENSOR, OUTPUT);
+  
+  digitalWrite(PIN_POWER_SENSOR, HIGH);
+  MySerial.begin(9600, SERIAL_8N1, RX_PIN, TX_PIN);
+
+  // Load cấu hình từ Flash
+  preferences.begin("cfg", true);
+  sleep_time_min = preferences.getInt("sleep", 5);
+  t_bom_phan = preferences.getInt("tb_p", 30);
+  t_bom_sach = preferences.getInt("tb_s", 30);
+  preferences.end();
+
+  quyTrinh_BomVaDo();
+  quyTrinh_RuaBinh();
+  guiDuLieu();
+
+  Serial.printf("Hoan tat. Deep Sleep %d phut...\n", sleep_time_min);
+  esp_sleep_enable_timer_wakeup(sleep_time_min * 60ULL * 1000000ULL);
+  esp_deep_sleep_start();
+}
+
+void loop() {}
